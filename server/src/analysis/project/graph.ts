@@ -310,6 +310,14 @@ export class Analyzer {
     /** Flag to mark when sorted arrays need rebuild */
     private symbolIndexDirty = false;
     
+    /**
+     * Monotonically increasing counter bumped whenever the global symbol
+     * index is mutated (file re-parsed, file deleted, etc.).  Consumers
+     * can compare snapshots to detect cross-file index changes.
+     */
+    private _indexVersion = 0;
+    get indexVersion(): number { return this._indexVersion; }
+    
     // ================================================================
     // CLASS INDEX for fast class lookups
     // ================================================================
@@ -335,6 +343,7 @@ export class Analyzer {
     
     /** Update all indexes from a file's AST */
     private updateAllIndexes(uri: string, ast: File): void {
+        this._indexVersion++;
         // Remove old entries from this URI
         this.removeIndexEntriesForUri(uri);
         
@@ -694,6 +703,7 @@ export class Analyzer {
      * Also removes global symbol index entries and the doc cache entry.
      */
     removeFromIndex(uri: string): void {
+        this._indexVersion++;
         const normalizedUri = normalizeUri(uri);
         this.removeIndexEntriesForUri(normalizedUri);
         // Remove from global symbol index

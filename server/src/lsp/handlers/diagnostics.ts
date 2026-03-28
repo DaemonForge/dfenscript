@@ -27,6 +27,30 @@ export function registerDiagnostics(conn: Connection, docs: TextDocuments<TextDo
     const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const DEBOUNCE_MS = 300;
 
+    // Cross-file revalidation: when the global symbol index changes
+    // (e.g. Copilot adds a function to file A), other open files that
+    // reference those symbols need their diagnostics refreshed too.
+    const CROSS_FILE_DEBOUNCE_MS = 800;
+    let crossFileTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastKnownIndexVersion = analyser.indexVersion;
+
+    /** Schedule a revalidation of all open docs EXCEPT `excludeUri`. */
+    const scheduleCrossFileRevalidation = (excludeUri: string) => {
+        if (crossFileTimer) clearTimeout(crossFileTimer);
+        crossFileTimer = setTimeout(() => {
+            crossFileTimer = undefined;
+            for (const doc of docs.all()) {
+                if (doc.uri === excludeUri) continue;
+                if (!analyser.isWorkspaceFile(doc.uri)) {
+                    conn.sendDiagnostics({ uri: doc.uri, diagnostics: [] });
+                    continue;
+                }
+                const diagnostics = analyser.runDiagnostics(doc);
+                conn.sendDiagnostics({ uri: doc.uri, diagnostics });
+            }
+        }, CROSS_FILE_DEBOUNCE_MS);
+    };
+
     docs.onDidOpen(validate);
     docs.onDidSave((change) => {
         // On save: cancel any pending debounce and run immediately
@@ -60,6 +84,15 @@ export function registerDiagnostics(conn: Connection, docs: TextDocuments<TextDo
                 conn.sendDiagnostics({ uri, diagnostics });
             }
         }, DEBOUNCE_MS));
+
+        // If the global symbol index changed (new class/function/enum added
+        // or removed), schedule a cross-file revalidation so other open
+        // documents pick up the change without the user needing to touch them.
+        const currentVersion = analyser.indexVersion;
+        if (currentVersion !== lastKnownIndexVersion) {
+            lastKnownIndexVersion = currentVersion;
+            scheduleCrossFileRevalidation(uri);
+        }
     });
 
     docs.onDidClose((change) => {
