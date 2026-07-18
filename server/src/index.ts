@@ -151,7 +151,13 @@ connection.onInitialized(() => {
     if (modParts.length > 0) {
         console.log(`  Modules: ${modParts.join(', ')}`);
     }
-    
+
+    } catch (err) {
+        // Swallow-and-log so indexingPromise always RESOLVES. Nothing awaits it on
+        // the normal path (checkWorkspace only awaits while !indexingComplete, which
+        // the finally sets), so a rejection here would surface as an unhandled
+        // promise rejection.
+        console.error(`Workspace indexing failed: ${err instanceof Error ? err.stack : String(err)}`);
     } finally {
         // Always mark indexing complete and notify the client, even if indexing
         // threw partway through — otherwise the client status bar spins forever

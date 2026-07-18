@@ -62,9 +62,13 @@ export function registerDiagnostics(conn: Connection, docs: TextDocuments<TextDo
             if (latestDoc) sendDocDiagnostics(conn, analyser, latestDoc);
         }, DEBOUNCE_MS));
 
-        // If the global symbol index changed (new class/function/enum added
-        // or removed), schedule a cross-file revalidation so other open
-        // documents pick up the change without the user needing to touch them.
+        // indexVersion bumps on every re-parse (not only on symbol add/remove),
+        // so this schedules a cross-file revalidation after most edits. It is
+        // intentionally over-eager but correct: a precise "symbols changed" gate
+        // would have to capture every cross-file-observable field (member/param
+        // signatures, default-ness, out/inout/notnull, …) or it would silently
+        // skip a needed refresh. The blast radius is the OPEN documents only,
+        // coalesced by the 800ms debounce, so redundant refreshes are cheap.
         const currentVersion = analyser.indexVersion;
         if (currentVersion !== lastKnownIndexVersion) {
             lastKnownIndexVersion = currentVersion;
