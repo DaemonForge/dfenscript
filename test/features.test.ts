@@ -3,7 +3,7 @@
  *
  *   1. findReferences     — workspace-wide symbol reference search
  *   2. prepareRename      — validates cursor is on a renameable identifier
- *   3. renameSymbol       — workspace-wide rename via findReferences
+ *   3. renameSymbol       — workspace-wide, identity-checked rename (rewrites call sites)
  *   4. getSignatureHelp   — active parameter / overload resolution
  *   5. Completion snippets — parameter placeholder snippets
  *   6. Diagnostic engine  — pluggable rule engine (ConflictingModifiers)
@@ -14,10 +14,10 @@
 
 import { Analyzer } from '../server/src/analysis/project/graph';
 import { DiagnosticEngine } from '../server/src/analysis/diagnostics/engine';
-import { RuleContext } from '../server/src/analysis/diagnostics/rules';
 import { parse, ClassDeclNode, FunctionDeclNode, File } from '../server/src/analysis/ast/parser';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { Position, DiagnosticSeverity } from 'vscode-languageserver';
+import * as url from 'url';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -269,6 +269,150 @@ class Dog extends Animal { };`;
         // declaration in lib + extends in main + field type in main = at least 3
         expect(edits.length).toBeGreaterThanOrEqual(3);
     });
+
+    test('rename rewrites method call sites, not just the declaration', () => {
+        const analyzer = freshAnalyzer();
+        const code = `class Widget {
+    void Render() { }
+    void Draw() { Render(); }
+};
+class App {
+    void Run(Widget w) { w.Render(); }
+};`;
+        const { doc } = indexDoc(analyzer, code);
+        // Cursor on 'Render' in its declaration
+        const edits = analyzer.renameSymbol(doc, pos(1, 9), 'Paint');
+        // declaration + unqualified call in Draw() + qualified w.Render() in Run()
+        expect(edits.length).toBe(3);
+    });
+
+    test('rename does not touch a same-named method on an unrelated class', () => {
+        const analyzer = freshAnalyzer();
+        const code = `class A { void Ping() { } };
+class B { void Ping() { } void Go() { Ping(); } };`;
+        const { doc } = indexDoc(analyzer, code);
+        // Rename A.Ping — B.Ping and B's Ping() call must be left alone
+        const edits = analyzer.renameSymbol(doc, pos(0, 15), 'Pong');
+        expect(edits.length).toBe(1);
+    });
+
+    test('rename skips an occurrence inside a large block comment (>500-char lookback)', () => {
+        const analyzer = freshAnalyzer();
+        const filler = 'x'.repeat(600); // pushes the /* opener out of getTokenAtPosition's 500-char window
+        const code = `class Widget {
+    void Render() { }
+    /* ${filler}
+       old code: Render();
+    */
+    void Draw() { Render(); }
+};`;
+        const { doc } = indexDoc(analyzer, code);
+        // Rename the Render declaration; the Render() inside the block comment must NOT be rewritten.
+        const edits = analyzer.renameSymbol(doc, pos(1, 9), 'Paint');
+        expect(edits.length).toBe(2); // declaration + the real Draw() call only
+    });
+
+    test('rename skips a file whose cached text is out of sync with its AST (parse-error stub)', () => {
+        const analyzer = freshAnalyzer();
+        const { doc: aDoc } = indexDoc(analyzer, `void Foo() { }`, 'file:///a.enscript');
+        indexDoc(analyzer, `class C { void M() { Foo(); } };`, 'file:///b.enscript');
+        // Simulate B failing to parse: its cached AST advances to a new version while
+        // textCache keeps last-good text at the old version (the exact divergence the guard catches).
+        (analyzer as any).docCache.get('file:///b.enscript').version += 1;
+        const edits = analyzer.renameSymbol(aDoc, pos(0, 5), 'Bar');
+        expect(edits.some(e => e.uri === 'file:///a.enscript')).toBe(true);   // A's declaration renamed
+        expect(edits.every(e => e.uri !== 'file:///b.enscript')).toBe(true);  // stale B skipped, not corrupted
+    });
+
+    test('refuses to rename a symbol defined only in a non-workspace (include-path) file', () => {
+        const analyzer = freshAnalyzer();
+        const wsUri = 'file:///c:/proj/ws/main.enscript';
+        const depUri = 'file:///c:/proj/dep/dep.enscript';
+        // Derive the root from the same URI base so the fsPath comparison is platform-robust.
+        analyzer.setWorkspaceRoots([url.fileURLToPath('file:///c:/proj/ws/')]);
+        indexDoc(analyzer, `class DepClass { };`, depUri);           // definition in include-path
+        const { doc: wsDoc } = indexDoc(analyzer, `class Main { DepClass m; };`, wsUri);
+        // Cursor on the DepClass reference in the workspace file.
+        expect(analyzer.prepareRename(wsDoc, pos(0, 13))).toBeNull();
+        expect(analyzer.renameSymbol(wsDoc, pos(0, 13), 'NewDep')).toEqual([]);
+    });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 3b. isInsideCommentOrStringAt — block-comment mask matches the old backward scan
+// ══════════════════════════════════════════════════════════════════════════════
+
+describe('isInsideCommentOrStringAt (block-comment mask)', () => {
+    // The original per-call algorithm, kept here as a reference oracle. The new
+    // implementation precomputes the block-comment part; it must agree at every
+    // offset, or diagnostics that skip comments/strings would flip.
+    const reference = (text: string, position: number): boolean => {
+        const lineStart = text.lastIndexOf('\n', position) + 1;
+        let lineEnd = text.indexOf('\n', position);
+        if (lineEnd === -1) lineEnd = text.length;
+        const line = text.substring(lineStart, lineEnd);
+        const posInLine = position - lineStart;
+        const commentIdx = line.indexOf('//');
+        if (commentIdx >= 0 && commentIdx < posInLine) return true;
+        let i = position - 1;
+        while (i >= 0) {
+            if (i > 0 && text[i - 1] === '*' && text[i] === '/') break;
+            if (i > 0 && text[i - 1] === '/' && text[i] === '*') return true;
+            i--;
+        }
+        let inString = false, stringChar = '';
+        for (let j = 0; j < posInLine; j++) {
+            const ch = line[j];
+            if (!inString && (ch === '"' || ch === "'")) { inString = true; stringChar = ch; }
+            else if (inString && ch === stringChar) {
+                let bc = 0, bi = j - 1;
+                while (bi >= 0 && line[bi] === '\\') { bc++; bi--; }
+                if (bc % 2 === 0) inString = false;
+            }
+        }
+        return inString;
+    };
+
+    test('matches reference at every offset across tricky inputs', () => {
+        const analyzer = freshAnalyzer();
+        const samples = [
+            `int a = 5; // http://x.com )( trailing`,
+            `/* block ( comment */ int b = f(x);`,
+            `string s = "a )( b"; int c = f(d);`,
+            `/* multi\nline ( comment */ x = y;`,
+            `char q = '"'; int y = g(z);`,
+            `a /* open only ( unclosed to end`,
+            `*/ stray close ( here`,
+            `x /*/ y`,
+            `p = q; /* c1 */ r /* c2 */ s;`,
+        ];
+        for (const text of samples) {
+            for (let p = 0; p < text.length; p++) {
+                expect((analyzer as any).isInsideCommentOrStringAt(text, p)).toBe(reference(text, p));
+            }
+        }
+    });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 3c. Index maintenance — reverse-index cleanup on re-index
+// ══════════════════════════════════════════════════════════════════════════════
+
+describe('index maintenance (reverse-index cleanup)', () => {
+    test('re-indexing a file drops its stale symbols and leaves no duplicates', () => {
+        const analyzer = freshAnalyzer();
+        const uri = 'file:///reindex.enscript';
+        // v1 defines Alpha and Beta
+        analyzer.parseAndCache(TextDocument.create(uri, 'enscript', 1, `class Alpha { }; class Beta { };`));
+        // v2 keeps Alpha, drops Beta, adds Gamma
+        analyzer.parseAndCache(TextDocument.create(uri, 'enscript', 2, `class Alpha { }; class Gamma { };`));
+
+        const a = analyzer as any;
+        expect(a.findClassByName('Beta')).toBeNull();          // removed
+        expect(a.findClassByName('Alpha')).not.toBeNull();     // kept
+        expect(a.findClassByName('Gamma')).not.toBeNull();     // added
+        expect(a.findAllClassesByName('Alpha').length).toBe(1); // exactly one, no stale dup
+    });
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -499,20 +643,6 @@ class Foo {
 // ══════════════════════════════════════════════════════════════════════════════
 
 describe('DiagnosticEngine', () => {
-    /** Build a minimal RuleContext. */
-    function makeContext(classes: ClassDeclNode[] = []): RuleContext {
-        const classMap = new Map<string, ClassDeclNode>();
-        for (const cls of classes) classMap.set(cls.name, cls);
-        return {
-            findClassByName: (name: string) => classMap.get(name) || null,
-            getClassHierarchy: (name: string) => {
-                const cls = classMap.get(name);
-                return cls ? [cls] : [];
-            },
-            indexedFileCount: 200
-        };
-    }
-
     test('detects abstract + static conflict on method', () => {
         const code = `class Foo {
     abstract static void BadMethod();
@@ -520,7 +650,7 @@ describe('DiagnosticEngine', () => {
         const doc = TextDocument.create('file:///test.enscript', 'enscript', 1, code);
         const ast = parse(doc);
         const engine = new DiagnosticEngine();
-        const diags = engine.run(ast, makeContext());
+        const diags = engine.run(ast);
         const conflict = diags.find(d => d.message.includes('abstract') && d.message.includes('static'));
         expect(conflict).toBeDefined();
     });
@@ -532,7 +662,7 @@ describe('DiagnosticEngine', () => {
         const doc = TextDocument.create('file:///test.enscript', 'enscript', 1, code);
         const ast = parse(doc);
         const engine = new DiagnosticEngine();
-        const diags = engine.run(ast, makeContext());
+        const diags = engine.run(ast);
         const conflict = diags.find(d => d.message.includes('abstract') && d.message.includes('private'));
         expect(conflict).toBeDefined();
     });
@@ -542,7 +672,7 @@ describe('DiagnosticEngine', () => {
         const doc = TextDocument.create('file:///test.enscript', 'enscript', 1, code);
         const ast = parse(doc);
         const engine = new DiagnosticEngine();
-        const diags = engine.run(ast, makeContext());
+        const diags = engine.run(ast);
         const conflict = diags.find(d => d.message.includes('abstract') && d.message.includes('sealed'));
         expect(conflict).toBeDefined();
     });
@@ -557,7 +687,7 @@ describe('DiagnosticEngine', () => {
         const doc = TextDocument.create('file:///test.enscript', 'enscript', 1, code);
         const ast = parse(doc);
         const engine = new DiagnosticEngine();
-        const diags = engine.run(ast, makeContext());
+        const diags = engine.run(ast);
         expect(diags.length).toBe(0);
     });
 
@@ -568,7 +698,7 @@ describe('DiagnosticEngine', () => {
             id: 'CUSTOM001',
             name: 'Custom Test Rule',
             severity: DiagnosticSeverity.Warning,
-            check: (ast, _ctx) => {
+            check: (ast) => {
                 // Flag any class named "Bad"
                 for (const node of ast.body) {
                     if (node.kind === 'ClassDecl' && (node as ClassDeclNode).name === 'Bad') {
@@ -587,7 +717,7 @@ describe('DiagnosticEngine', () => {
 class Good { };`;
         const doc = TextDocument.create('file:///test.enscript', 'enscript', 1, code);
         const ast = parse(doc);
-        const diags = engine.run(ast, makeContext());
+        const diags = engine.run(ast);
         // Should have the custom rule diagnostic (for "Bad") but no built-in conflicts
         const customDiag = diags.find(d => d.message.includes('should not be named'));
         expect(customDiag).toBeDefined();
@@ -610,7 +740,7 @@ class Good { };`;
         const ast = parse(doc);
 
         // Should still get the abstract+static diagnostic from the built-in rule
-        const diags = engine.run(ast, makeContext());
+        const diags = engine.run(ast);
         const conflict = diags.find(d =>
             d.message.includes('abstract') && d.message.includes('static'));
         expect(conflict).toBeDefined();
@@ -765,11 +895,7 @@ describe('sealed class inheritance', () => {
         const code = `abstract sealed class Bad { };`;
         const doc = TextDocument.create('file:///test.enscript', 'enscript', 1, code);
         const ast = parse(doc);
-        const diags = engine.run(ast, {
-            findClassByName: () => null,
-            getClassHierarchy: () => [],
-            indexedFileCount: 200
-        });
+        const diags = engine.run(ast);
         expect(diags.some(d => d.message.includes('abstract') && d.message.includes('sealed'))).toBe(true);
     });
 

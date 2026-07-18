@@ -9,7 +9,6 @@ import { registerSignatureHelp } from './handlers/signatureHelp';
 import { registerWorkspaceSymbol } from './handlers/workspaceSymbol';
 import { registerDiagnostics } from './handlers/diagnostics';
 import { registerDumpDiagnostics } from './handlers/dumpDiagnostics';
-import { registerIncludePaths } from './handlers/includePaths';
 
 export function registerAllHandlers(conn: Connection, docs: TextDocuments<TextDocument>): void {
     registerCompletion(conn, docs);
@@ -21,5 +20,4 @@ export function registerAllHandlers(conn: Connection, docs: TextDocuments<TextDo
     registerWorkspaceSymbol(conn, docs);
     registerDiagnostics(conn, docs);
     registerDumpDiagnostics(conn, docs);
-    registerIncludePaths(conn, docs);
 }

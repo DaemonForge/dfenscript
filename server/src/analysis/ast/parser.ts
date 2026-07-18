@@ -1020,17 +1020,18 @@ export function parse(
         const vars: VarDeclNode[] = [];
         let sawDefault = false;
         while (!eof()) {
-            const typeNode = structuredClone(baseTypeNode);
-
             // Support trailing `T name[]`
             if (peek().value === '[') {
 
                 // Prevent additional [] after identifier if already declared in type
-                if (typeNode.arrayDims.length !== 0) {
+                if (baseTypeNode.arrayDims.length !== 0) {
                     throwErr(peek(), "not another [");
                 }
 
-                parseArrayDims(doc, typeNode);
+                // Consume the trailing '[..]' tokens into a throwaway scratch node.
+                // The parsed dims are unused (each var's type is baseTypeNode below),
+                // so a shallow copy avoids a per-declaration structuredClone.
+                parseArrayDims(doc, { ...baseTypeNode, arrayDims: [] });
             }
 
             // value initialization (skip for now)

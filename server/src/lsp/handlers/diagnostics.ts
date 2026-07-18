@@ -1,27 +1,19 @@
 import {
   Connection,
-  Diagnostic,
-  DiagnosticSeverity,
   TextDocumentChangeEvent,
   TextDocuments
 } from 'vscode-languageserver';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { Analyzer } from '../../analysis/project/graph';
+import { sendDocDiagnostics, revalidateOpenDocs } from '../revalidate';
 import * as fs from 'node:fs';
 import * as url from 'node:url';
 
 export function registerDiagnostics(conn: Connection, docs: TextDocuments<TextDocument>): void {
     const analyser = Analyzer.instance();
 
-    const validate = (change: TextDocumentChangeEvent<TextDocument>) => {
-        // Only report diagnostics for files inside the workspace folder
-        if (!analyser.isWorkspaceFile(change.document.uri)) {
-            conn.sendDiagnostics({ uri: change.document.uri, diagnostics: [] });
-            return;
-        }
-        const diagnostics = analyser.runDiagnostics(change.document);
-        conn.sendDiagnostics({ uri: change.document.uri, diagnostics });
-    };
+    const validate = (change: TextDocumentChangeEvent<TextDocument>) =>
+        sendDocDiagnostics(conn, analyser, change.document);
 
     // Debounce timers per-URI so each file gets its own delay
     const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -39,15 +31,7 @@ export function registerDiagnostics(conn: Connection, docs: TextDocuments<TextDo
         if (crossFileTimer) clearTimeout(crossFileTimer);
         crossFileTimer = setTimeout(() => {
             crossFileTimer = undefined;
-            for (const doc of docs.all()) {
-                if (doc.uri === excludeUri) continue;
-                if (!analyser.isWorkspaceFile(doc.uri)) {
-                    conn.sendDiagnostics({ uri: doc.uri, diagnostics: [] });
-                    continue;
-                }
-                const diagnostics = analyser.runDiagnostics(doc);
-                conn.sendDiagnostics({ uri: doc.uri, diagnostics });
-            }
+            revalidateOpenDocs(conn, docs, analyser, excludeUri);
         }, CROSS_FILE_DEBOUNCE_MS);
     };
 
@@ -75,14 +59,7 @@ export function registerDiagnostics(conn: Connection, docs: TextDocuments<TextDo
             debounceTimers.delete(uri);
             // Re-fetch the latest document — the user may have typed more
             const latestDoc = docs.get(uri);
-            if (latestDoc) {
-                if (!analyser.isWorkspaceFile(uri)) {
-                    conn.sendDiagnostics({ uri, diagnostics: [] });
-                    return;
-                }
-                const diagnostics = analyser.runDiagnostics(latestDoc);
-                conn.sendDiagnostics({ uri, diagnostics });
-            }
+            if (latestDoc) sendDocDiagnostics(conn, analyser, latestDoc);
         }, DEBOUNCE_MS));
 
         // If the global symbol index changed (new class/function/enum added
@@ -117,6 +94,10 @@ export function registerDiagnostics(conn: Connection, docs: TextDocuments<TextDo
             } catch {
                 // Ignore URI parsing errors for non-file schemes
             }
+        } else {
+            // Non-file buffers (untitled:, chat code blocks) never enter any
+            // index; drop their cached AST so it doesn't accumulate per session.
+            analyser.evictDocCache(uri);
         }
     });
 }

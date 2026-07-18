@@ -14,6 +14,7 @@ import * as url from 'node:url';
 import * as fs from 'fs/promises';
 import { findAllFiles, readFileUtf8 } from './util/fs';
 import { Analyzer } from './analysis/project/graph';
+import { revalidateOpenDocs } from './lsp/revalidate';
 import { getConfiguration } from './util/config';
 
 
@@ -51,6 +52,8 @@ connection.onInitialize((_params: InitializeParams): InitializeResult => {
 
 connection.onInitialized(() => {
     indexingPromise = (async () => {
+    let indexedCount = 0; // files successfully parsed this run (for the completion notification)
+    try {
     const config = await getConfiguration(connection);
     const includePaths = config.includePaths as string[] || [];
     const preprocessorDefines = config.preprocessorDefines as string[] || [];
@@ -108,9 +111,16 @@ connection.onInitialized(() => {
         const filePath = allFiles[i];
         const uri = url.pathToFileURL(filePath).toString();
         
-        const text = await readFileUtf8(filePath);
-        const doc = TextDocument.create(uri, 'enscript', 1, text);
-        Analyzer.instance().parseAndCache(doc);
+        try {
+            const text = await readFileUtf8(filePath);
+            const doc = TextDocument.create(uri, 'enscript', 1, text);
+            Analyzer.instance().parseAndCache(doc);
+            indexedCount++;
+        } catch (err) {
+            // One unreadable/unparseable file must not abort the whole batch.
+            console.warn(`Failed to index ${filePath}: ${String(err)}`);
+            continue;
+        }
 
         // Send progress updates at most every 500ms
         const now = Date.now();
@@ -142,12 +152,16 @@ connection.onInitialized(() => {
         console.log(`  Modules: ${modParts.join(', ')}`);
     }
     
-    // Notify client that indexing is complete - trigger refresh of open files
-    indexingComplete = true;
-    connection.sendNotification('enscript/indexingComplete', { 
-        fileCount: allFiles.length,
-        workspaceRoots: workspaceRoots 
-    });
+    } finally {
+        // Always mark indexing complete and notify the client, even if indexing
+        // threw partway through — otherwise the client status bar spins forever
+        // and enscript/checkWorkspace awaits a promise that never resolves.
+        indexingComplete = true;
+        connection.sendNotification('enscript/indexingComplete', {
+            fileCount: indexedCount,
+            workspaceRoots: workspaceRoots
+        });
+    }
     })(); // end of indexingPromise IIFE
 });
 
@@ -259,28 +273,13 @@ connection.onDidChangeWatchedFiles(async (params) => {
     if (reindexedCount > 0) {
         console.log(`Re-indexed ${reindexedCount} externally changed file(s)`);
         // Re-validate all open documents since the index changed
-        for (const doc of documents.all()) {
-            if (!analyser.isWorkspaceFile(doc.uri)) {
-                connection.sendDiagnostics({ uri: doc.uri, diagnostics: [] });
-                continue;
-            }
-            const diagnostics = analyser.runDiagnostics(doc);
-            connection.sendDiagnostics({ uri: doc.uri, diagnostics });
-        }
+        revalidateOpenDocs(connection, documents, analyser);
     }
 });
 
 // Re-validate every open enscript document (called by the client after indexing completes)
 connection.onNotification('enscript/revalidateOpenFiles', () => {
-    const analyser = Analyzer.instance();
-    for (const doc of documents.all()) {
-        if (!analyser.isWorkspaceFile(doc.uri)) {
-            connection.sendDiagnostics({ uri: doc.uri, diagnostics: [] });
-            continue;
-        }
-        const diagnostics = analyser.runDiagnostics(doc);
-        connection.sendDiagnostics({ uri: doc.uri, diagnostics });
-    }
+    revalidateOpenDocs(connection, documents, Analyzer.instance());
 });
 
 // Wire all feature handlers.

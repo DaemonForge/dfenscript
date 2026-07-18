@@ -39,7 +39,6 @@
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { Position, Range, Location, SymbolInformation, SymbolKind, Diagnostic, DiagnosticSeverity } from 'vscode-languageserver';
 import { parse, ParseError, ClassDeclNode, File, SymbolNodeBase, FunctionDeclNode, VarDeclNode, TypedefNode, toSymbolKind, EnumDeclNode, EnumMemberDeclNode, TypeNode, ReturnStatementInfo } from '../ast/parser';
-import { prettyPrint } from '../ast/printer';
 import { Token, TokenKind } from '../lexer/token';
 import { keywords } from '../lexer/rules';
 import { normalizeUri } from '../../util/uri';
@@ -286,6 +285,13 @@ export class Analyzer {
     }
 
     private docCache = new Map<string, File>();
+    /**
+     * Source text for WORKSPACE files only, kept in sync with docCache at parse
+     * time. Powers workspace-wide rename without re-reading disk. Bounded to the
+     * user's own files — read-only vanilla/include-path files are never cached
+     * here (and are never rewritten by a rename).
+     */
+    private textCache = new Map<string, { version: number; text: string }>();
     private parseErrorCount = 0;
     private preprocessorDefines: Set<string> = new Set();
     private diagnosticEngine = new DiagnosticEngine();
@@ -317,6 +323,87 @@ export class Analyzer {
      */
     private _indexVersion = 0;
     get indexVersion(): number { return this._indexVersion; }
+
+    /**
+     * Memo for getClassHierarchyOrdered top-level results, self-invalidated
+     * whenever the index changes (both mutation sites bump _indexVersion).
+     * getClassHierarchyOrdered is the hottest shared primitive — walked many
+     * times per completion and per diagnostics run — so caching it cuts the
+     * dominant recurring CPU cost across every feature.
+     */
+    private hierarchyCache = new Map<string, ClassDeclNode[]>();
+    private hierarchyCacheVersion = -1;
+
+    /**
+     * Lazy, version-gated index of class-method name -> declaring nodes, rebuilt
+     * from classIndex only when the index changes. Lets findFunctionOverloads
+     * resolve unqualified calls in O(1) instead of scanning every class member.
+     */
+    private methodsByName = new Map<string, FunctionDeclNode[]>();
+    private methodsByNameVersion = -1;
+
+    /**
+     * Lazy, version-gated set of member names declared private/protected anywhere
+     * in the index. checkAccessModifierViolations only ever flags a restricted
+     * member, so any name absent from this set can skip all the per-token type
+     * resolution work with an identical (empty) result.
+     */
+    private restrictedMemberNames = new Set<string>();
+    private restrictedMemberNamesVersion = -1;
+    private getRestrictedMemberNames(): Set<string> {
+        if (this.restrictedMemberNamesVersion !== this._indexVersion) {
+            this.restrictedMemberNames.clear();
+            for (const classes of this.classIndex.values()) {
+                for (const classNode of classes) {
+                    for (const member of classNode.members || []) {
+                        if (member.name && (member.modifiers?.includes('private') || member.modifiers?.includes('protected'))) {
+                            this.restrictedMemberNames.add(member.name);
+                        }
+                    }
+                }
+            }
+            this.restrictedMemberNamesVersion = this._indexVersion;
+        }
+        return this.restrictedMemberNames;
+    }
+
+    /** Per-(uri,version) memo of comment-stripped document text. */
+    private strippedTextCache = new Map<string, { version: number; text: string }>();
+    /**
+     * Comment-stripped document text (comments replaced by spaces to preserve
+     * offsets), memoized so the two whole-document passes run once per edit
+     * instead of once per resolveVariableType regex-fallback call.
+     */
+    private getCommentStrippedText(doc: TextDocument): string {
+        const uri = normalizeUri(doc.uri);
+        const cached = this.strippedTextCache.get(uri);
+        if (cached && cached.version === doc.version) return cached.text;
+        const text = doc.getText()
+            .replace(/\/\/.*$/gm, m => ' '.repeat(m.length))
+            .replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '));
+        this.strippedTextCache.set(uri, { version: doc.version, text });
+        return text;
+    }
+    private getMethodsByName(): Map<string, FunctionDeclNode[]> {
+        if (this.methodsByNameVersion !== this._indexVersion) {
+            this.methodsByName.clear();
+            // Same iteration order as the old inline classIndex scan, so the
+            // resulting overload order is byte-for-byte identical.
+            for (const classes of this.classIndex.values()) {
+                for (const classNode of classes) {
+                    for (const member of classNode.members || []) {
+                        if (member.kind === 'FunctionDecl' && member.name) {
+                            let arr = this.methodsByName.get(member.name);
+                            if (!arr) { arr = []; this.methodsByName.set(member.name, arr); }
+                            arr.push(member as FunctionDeclNode);
+                        }
+                    }
+                }
+            }
+            this.methodsByNameVersion = this._indexVersion;
+        }
+        return this.methodsByName;
+    }
     
     // ================================================================
     // CLASS INDEX for fast class lookups
@@ -340,17 +427,31 @@ export class Analyzer {
     
     /** Constructor index: className -> className (tracks which class names have constructors) */
     private constructorIndex: Map<string, string> = new Map();
-    
+
+    /**
+     * Reverse index: uri -> the names it contributed to each forward index above.
+     * Lets removeIndexEntriesForUri touch only the edited file's symbols instead
+     * of scanning every map (O(edited file) vs O(whole workspace) per keystroke).
+     * Kept in exact sync with the forward writes in updateAllIndexes (the sole
+     * writer of those maps).
+     */
+    private symbolsByUri: Map<string, { classes: string[]; enums: string[]; functions: string[]; typedefs: string[] }> = new Map();
+
     /** Update all indexes from a file's AST */
     private updateAllIndexes(uri: string, ast: File): void {
         this._indexVersion++;
         // Remove old entries from this URI
         this.removeIndexEntriesForUri(uri);
-        
+
+        // Record the names this URI contributes so removal can be targeted next
+        // time instead of scanning every map. Built atomically with the forward
+        // writes below so the two can never drift.
+        const contributed = { classes: [] as string[], enums: [] as string[], functions: [] as string[], typedefs: [] as string[] };
+
         // Add new entries
         for (const node of ast.body) {
             if (!node.name) continue;
-            
+
             if (node.kind === 'ClassDecl') {
                 const classNode = node as ClassDeclNode;
                 (classNode as any)._sourceUri = uri;
@@ -360,7 +461,8 @@ export class Analyzer {
                     this.classIndex.set(node.name, existing);
                 }
                 existing.push(classNode);
-                
+                contributed.classes.push(node.name);
+
                 // Track constructors: any member function whose name matches the class name
                 for (const member of classNode.members || []) {
                     if (member.kind === 'FunctionDecl' && member.name === node.name) {
@@ -371,6 +473,7 @@ export class Analyzer {
             } else if (node.kind === 'EnumDecl') {
                 (node as any)._sourceUri = uri;
                 this.enumIndex.set(node.name, node as EnumDeclNode);
+                contributed.enums.push(node.name);
             } else if (node.kind === 'FunctionDecl') {
                 const funcNode = node as FunctionDeclNode;
                 (funcNode as any)._sourceUri = uri;
@@ -380,15 +483,72 @@ export class Analyzer {
                     this.functionIndex.set(node.name, existing);
                 }
                 existing.push(funcNode);
+                contributed.functions.push(node.name);
             } else if (node.kind === 'Typedef') {
                 (node as any)._sourceUri = uri;
                 this.typedefIndex.set(node.name, node as TypedefNode);
+                contributed.typedefs.push(node.name);
             }
         }
+
+        this.symbolsByUri.set(uri, contributed);
     }
-    
-    /** Remove all index entries from a specific URI */
+
+    /**
+     * Remove all index entries contributed by a URI. Uses the per-URI reverse
+     * index to touch only that file's names — O(symbols in the edited file)
+     * rather than O(all workspace symbols) on every keystroke re-parse. Falls
+     * back to a full scan when no record exists (first index of the URI, or a
+     * defensive guard against any future desync).
+     */
     private removeIndexEntriesForUri(uri: string): void {
+        const contributed = this.symbolsByUri.get(uri);
+        if (!contributed) {
+            this.removeIndexEntriesFullScan(uri);
+            return;
+        }
+
+        // Class index — multi-URI (modded classes), so filter this URI's entries
+        // out of each name's array rather than deleting the key outright.
+        for (const name of contributed.classes) {
+            const classes = this.classIndex.get(name);
+            if (!classes) continue;
+            const filtered = classes.filter((c: any) => c._sourceUri !== uri);
+            if (filtered.length === 0) {
+                this.classIndex.delete(name);
+                // Class name gone entirely → its constructor entry is orphaned
+                // (mirrors the old "if !classIndex.has(name)" sweep).
+                this.constructorIndex.delete(name);
+            } else if (filtered.length !== classes.length) {
+                this.classIndex.set(name, filtered);
+            }
+        }
+
+        // Enum / typedef indexes — single entry per name (last writer wins), so
+        // only delete if this URI still owns the entry.
+        for (const name of contributed.enums) {
+            const node = this.enumIndex.get(name);
+            if (node && (node as any)._sourceUri === uri) this.enumIndex.delete(name);
+        }
+        for (const name of contributed.typedefs) {
+            const node = this.typedefIndex.get(name);
+            if (node && (node as any)._sourceUri === uri) this.typedefIndex.delete(name);
+        }
+
+        // Function index — multi-URI (overloads across files).
+        for (const name of contributed.functions) {
+            const funcs = this.functionIndex.get(name);
+            if (!funcs) continue;
+            const filtered = funcs.filter((f: any) => f._sourceUri !== uri);
+            if (filtered.length === 0) this.functionIndex.delete(name);
+            else if (filtered.length !== funcs.length) this.functionIndex.set(name, filtered);
+        }
+
+        this.symbolsByUri.delete(uri);
+    }
+
+    /** Original O(all symbols) removal — the fallback for removeIndexEntriesForUri. */
+    private removeIndexEntriesFullScan(uri: string): void {
         // Remove from class index
         for (const [name, classes] of this.classIndex) {
             const filtered = classes.filter((c: any) => c._sourceUri !== uri);
@@ -398,14 +558,14 @@ export class Analyzer {
                 this.classIndex.set(name, filtered);
             }
         }
-        
+
         // Remove from enum index
         for (const [name, node] of this.enumIndex) {
             if ((node as any)._sourceUri === uri) {
                 this.enumIndex.delete(name);
             }
         }
-        
+
         // Remove from function index
         for (const [name, funcs] of this.functionIndex) {
             const filtered = funcs.filter((f: any) => f._sourceUri !== uri);
@@ -415,14 +575,14 @@ export class Analyzer {
                 this.functionIndex.set(name, filtered);
             }
         }
-        
+
         // Remove from typedef index
         for (const [name, node] of this.typedefIndex) {
             if ((node as any)._sourceUri === uri) {
                 this.typedefIndex.delete(name);
             }
         }
-        
+
         // Remove constructor index entries for classes that were removed
         // Re-check: if classIndex no longer has the name, remove from constructorIndex
         for (const [name] of this.constructorIndex) {
@@ -699,8 +859,21 @@ export class Analyzer {
     }
 
     /**
+     * Drop a document's cached AST without touching any symbol index. Safe only
+     * for non-file: buffers (untitled:, chat code blocks) that never enter an
+     * index — for real files use removeFromIndex. Avoids an _indexVersion bump
+     * (and the cross-file revalidation it would trigger).
+     */
+    evictDocCache(uri: string): void {
+        const normalizedUri = normalizeUri(uri);
+        this.docCache.delete(normalizedUri);
+        this.textCache.delete(normalizedUri);
+        this.strippedTextCache.delete(normalizedUri);
+    }
+
+    /**
      * Remove a file from all indexes (used when a file is deleted on disk).
-     * Also removes global symbol index entries and the doc cache entry.
+     * Also removes global symbol index entries and the doc/text caches.
      */
     removeFromIndex(uri: string): void {
         this._indexVersion++;
@@ -714,6 +887,8 @@ export class Analyzer {
         }
         this.symbolIndexDirty = true;
         this.docCache.delete(normalizedUri);
+        this.textCache.delete(normalizedUri);
+        this.strippedTextCache.delete(normalizedUri);
     }
 
     private ensure(doc: TextDocument): File {
@@ -740,6 +915,11 @@ export class Analyzer {
             if (normalizedUri.startsWith('file:')) {
                 this.updateGlobalSymbolIndex(normalizedUri, ast);
                 this.updateAllIndexes(normalizedUri, ast);
+                // Cache source text for workspace files only (rename scans them);
+                // bounded to the user's own files, not the vanilla script dump.
+                if (this.isWorkspaceFile(normalizedUri)) {
+                    this.textCache.set(normalizedUri, { version: doc.version, text: doc.getText() });
+                }
             }
             return ast;
         } catch (err) {
@@ -1024,11 +1204,9 @@ export class Analyzer {
         
         // Regex fallbacks for cases the AST-based lookup misses
         // (e.g., variables in unparsed regions)
-        // Strip comments to prevent matching identifiers inside comment text.
-        // Replace with spaces to preserve character positions.
-        const text = doc.getText()
-            .replace(/\/\/.*$/gm, m => ' '.repeat(m.length))
-            .replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '));
+        // Comment-stripped text (comments → spaces, offsets preserved), memoized
+        // per edit so the two whole-document passes don't run on every call.
+        const text = this.getCommentStrippedText(doc);
         const regexKeywords = new Set(['if', 'while', 'for', 'switch', 'return', 'new', 'delete', 'class', 'enum', 'else', 'foreach', 'void', 'override', 'static', 'private', 'protected', 'const', 'ref', 'autoptr', 'proto', 'native', 'modded', 'sealed', 'event', 'typedef', 'case', 'break', 'continue', 'this', 'super', 'null', 'true', 'false', 'out', 'inout', 'volatile']);
         
         // Pattern: Type varName; or Type varName = or Type varName[  (C-style array)
@@ -2900,6 +3078,19 @@ export class Analyzer {
      *   Returns: [Entity, modded Entity, ManBase, modded ManBase, PlayerBase, modded PlayerBase]
      */
     private getClassHierarchyOrdered(className: string, visited: Set<string>): ClassDeclNode[] {
+        // Only the outermost (top-level) call has an empty visited set. Cache
+        // those results, keyed by className, invalidated on any index change.
+        // Recursive calls (non-empty visited) may return partial, cycle-pruned
+        // hierarchies, so they must never read or write the cache.
+        const isTopLevel = visited.size === 0;
+        if (isTopLevel) {
+            if (this.hierarchyCacheVersion !== this._indexVersion) {
+                this.hierarchyCache.clear();
+                this.hierarchyCacheVersion = this._indexVersion;
+            }
+            const cached = this.hierarchyCache.get(className);
+            if (cached) return [...cached]; // copy: callers treat the result as their own array
+        }
         if (visited.has(className)) return [];
         visited.add(className);
         
@@ -2927,10 +3118,11 @@ export class Analyzer {
             // className might be a typedef (e.g., typedef ItemBase InventoryItemSuper)
             // Resolve through typedef and retry with the underlying type
             const resolved = this.resolveTypedef(className);
-            if (resolved !== className) {
-                return this.getClassHierarchyOrdered(resolved, visited);
-            }
-            return [];
+            const viaTypedef = resolved !== className
+                ? this.getClassHierarchyOrdered(resolved, visited)
+                : [];
+            if (isTopLevel) this.hierarchyCache.set(className, viaTypedef);
+            return isTopLevel ? [...viaTypedef] : viaTypedef;
         }
         
         // Separate original class from modded classes
@@ -2964,37 +3156,9 @@ export class Analyzer {
             result.push(originalClass);
         }
         result.push(...moddedClasses);
-        
-        return result;
-    }
 
-    /**
-     * Get all classes in a hierarchy including:
-     * - The class itself
-     * - All parent classes (via extends)
-     * - All modded versions of any class in the hierarchy
-     * @deprecated Use getClassHierarchyOrdered for ordered results
-     */
-    private getClassHierarchy(className: string, visited: Set<string>): ClassDeclNode[] {
-        const result: ClassDeclNode[] = [];
-        
-        if (visited.has(className)) return result;
-        visited.add(className);
-        
-        // Find all classes with this name (includes modded classes)
-        const classNodes = this.findAllClassesByName(className);
-        
-        for (const classNode of classNodes) {
-            result.push(classNode);
-            
-            // Walk up inheritance chain
-            if (classNode.base?.identifier) {
-                const parentClasses = this.getClassHierarchy(classNode.base.identifier, visited);
-                result.push(...parentClasses);
-            }
-        }
-        
-        return result;
+        if (isTopLevel) this.hierarchyCache.set(className, result);
+        return isTopLevel ? [...result] : result;
     }
 
     /**
@@ -3223,17 +3387,9 @@ export class Analyzer {
             }
         }
 
-        // Scan all cached documents for occurrences of the symbol name
+        // Scan all cached documents for occurrences of the symbol name.
+        // We scan the AST nodes directly for name matches (no disk re-read).
         for (const [uri, ast] of this.docCache) {
-            // Get the document text — we need it to scan for token positions
-            // For files not currently open, we may not have a TextDocument,
-            // so we reconstruct from docCache knowledge
-            let scanDoc: TextDocument | undefined;
-            
-            // Try to find the document by reading from disk is not practical here.
-            // Instead, we scan the AST nodes directly for name matches.
-            // This is faster and doesn't require re-reading files.
-
             // 1. Scan class declarations: class name, base class name, members
             for (const node of ast.body) {
                 if (node.kind === 'ClassDecl') {
@@ -3335,8 +3491,15 @@ export class Analyzer {
                         if (isTypeSymbol && param.type?.identifier === name) {
                             addLocation(uri, param.type.start, param.type.end);
                         }
+                        if (isTypeSymbol && param.type?.genericArgs) {
+                            for (const ga of param.type.genericArgs) {
+                                if (ga.identifier === name) {
+                                    addLocation(uri, ga.start, ga.end);
+                                }
+                            }
+                        }
                     }
-                    
+
                     // Locals
                     for (const local of func.locals || []) {
                         if (isTypeSymbol && local.type?.identifier === name) {
@@ -3350,6 +3513,13 @@ export class Analyzer {
                     const v = node as VarDeclNode;
                     if (isTypeSymbol && v.type?.identifier === name) {
                         addLocation(uri, v.type.start, v.type.end);
+                    }
+                    if (isTypeSymbol && v.type?.genericArgs) {
+                        for (const ga of v.type.genericArgs) {
+                            if (ga.identifier === name) {
+                                addLocation(uri, ga.start, ga.end);
+                            }
+                        }
                     }
                 }
                 
@@ -3396,13 +3566,17 @@ export class Analyzer {
         const definitions = this.resolveDefinitions(doc, _pos);
         if (definitions.length === 0) return null;
 
-        // Don't allow renaming built-in types or engine symbols
-        // (we can only rename symbols defined in user files)
-        const hasUserDefinition = definitions.some(d => {
+        // Only allow renaming symbols DEFINED in a workspace file. Rename can only
+        // rewrite workspace files (renameSymbol scans textCache, which holds
+        // workspace files only), so a symbol whose declaration lives in a
+        // read-only include-path/vanilla file would get a broken partial rename —
+        // workspace references rewritten, declaration left behind. isWorkspaceFile
+        // returns true when no workspace root is set (e.g. in tests).
+        const hasWorkspaceDefinition = definitions.some(d => {
             const defUri = (d as any)._sourceUri || d.uri;
-            return defUri && defUri.startsWith('file:');
+            return defUri && this.isWorkspaceFile(defUri);
         });
-        if (!hasUserDefinition) return null;
+        if (!hasWorkspaceDefinition) return null;
 
         // Return the range of the token under cursor
         const startPos = doc.positionAt(token.start);
@@ -3410,22 +3584,86 @@ export class Analyzer {
         return { start: startPos, end: endPos };
     }
 
+    /**
+     * Stable identity key for a symbol *definition*, so occurrences that resolve
+     * to the SAME declaration can be matched independently of node object identity
+     * (the same symbol appears as different node objects across the index vs a
+     * local AST). Keyed by declaration URI + name position.
+     */
+    private defKey(d: SymbolNodeBase): string {
+        const u = (d as any)._sourceUri || d.uri || '';
+        return `${normalizeUri(u)}#${d.nameStart.line}:${d.nameStart.character}`;
+    }
+
     // ========================================================================
-    // RENAME SYMBOL — Workspace-wide symbol rename using findReferences
+    // RENAME SYMBOL — Workspace-wide, identity-checked rename
+    // ========================================================================
+    // Every occurrence of the name is resolved through resolveDefinitions and
+    // only renamed if it points at the SAME declaration as the cursor symbol.
+    // This finds call sites, member accesses, `new`, static/cast and type refs
+    // (which a declaration-only scan misses) while never touching a same-named
+    // method/field on an unrelated class. Only workspace files are rewritten;
+    // read-only vanilla/include-path files are excluded by construction (their
+    // text is not cached). Rename is user-initiated, so the per-occurrence
+    // resolve cost is acceptable.
     // ========================================================================
     renameSymbol(doc: TextDocument, _pos: Position, _newName: string): { uri: string; range: Range }[] {
-        // Use prepareRename to validate first
-        const range = this.prepareRename(doc, _pos);
-        if (!range) return [];
+        // Validate the cursor is on a renameable, user-defined identifier.
+        if (!this.prepareRename(doc, _pos)) return [];
 
-        // Find all references (including the declaration itself)
-        const refs = this.findReferences(doc, _pos, true);
-        
-        // Convert Location[] to the edit format
-        return refs.map(ref => ({
-            uri: ref.uri,
-            range: ref.range
-        }));
+        // Identify the target by its definition(s); every kept occurrence must
+        // resolve to one of these.
+        const targetDefs = this.resolveDefinitions(doc, _pos);
+        if (targetDefs.length === 0) return [];
+        const targetKeys = new Set(targetDefs.map(d => this.defKey(d)));
+
+        const nameToken = getTokenAtPosition(doc.getText(), doc.offsetAt(_pos));
+        const name = nameToken?.value;
+        if (!name) return [];
+
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const nameRe = new RegExp(`\\b${escaped}\\b`, 'g');
+
+        const results: { uri: string; range: Range }[] = [];
+        const seen = new Set<string>();
+
+        for (const [uri, ast] of this.docCache) {
+            const cached = this.textCache.get(uri); // workspace files only
+            // Skip files whose cached text is out of sync with the cached AST — a
+            // file currently failing to parse holds an empty stub AST at version N
+            // while textCache still has last-good text at N-1; renaming against
+            // that stale text would compute edit ranges for a buffer it no longer
+            // matches and corrupt the file.
+            if (!cached || cached.version !== ast.version) continue;
+            const text = cached.text;
+            if (text.indexOf(name) === -1) continue;
+
+            const fileDoc = TextDocument.create(uri, 'enscript', ast.version, text);
+            nameRe.lastIndex = 0;
+            let m: RegExpExecArray | null;
+            while ((m = nameRe.exec(text)) !== null) {
+                const tok = getTokenAtPosition(text, m.index);
+                // Exact identifier token (not a substring of a larger word).
+                if (!tok || tok.start !== m.index || tok.value !== name || tok.kind !== TokenKind.Identifier) continue;
+                // Reject occurrences inside comments/strings. getTokenAtPosition's
+                // own block-comment guard only looks back 500 chars, so an
+                // identifier inside a block comment opened further back would slip
+                // through; isInsideCommentOrStringAt uses the full-document mask.
+                if (this.isInsideCommentOrStringAt(text, tok.start)) continue;
+
+                const startPos = fileDoc.positionAt(tok.start);
+                const key = `${uri}#${startPos.line}:${startPos.character}`;
+                if (seen.has(key)) continue;
+
+                const occDefs = this.resolveDefinitions(fileDoc, startPos);
+                if (occDefs.some(d => targetKeys.has(this.defKey(d)))) {
+                    seen.add(key);
+                    results.push({ uri, range: { start: startPos, end: fileDoc.positionAt(tok.end) } });
+                }
+            }
+        }
+
+        return results;
     }
 
     // ========================================================================
@@ -3772,15 +4010,44 @@ export class Analyzer {
         return lo;
     }
 
+    // Per-text memo of the block-comment mask (see below). Keyed by text
+    // identity — within one runDiagnostics all checkers share the same `text`
+    // object, so the mask is built once and reused across every call.
+    private lastMaskText: string | null = null;
+    private lastBlockMask: Uint8Array | null = null;
+
+    /**
+     * Forward O(n) equivalent of the old per-call backward block-comment scan.
+     * blockMask[p] is 1 iff scanning backward from p hits a block-comment OPEN
+     * before a CLOSE — i.e. exactly what the previous loop returned, quirks
+     * included (it is deliberately naive about block-open sequences inside
+     * strings/line-comments, matching the original). Precomputing this removes
+     * the O(n) backward walk that made the per-keystroke diagnostics path
+     * quadratic across its 9 call sites.
+     */
+    private static buildBlockCommentMask(text: string): Uint8Array {
+        const mask = new Uint8Array(text.length);
+        let inBlock = 0;
+        for (let p = 0; p < text.length; p++) {
+            mask[p] = inBlock; // reflects delimiter pairs ending at indices < p
+            if (p > 0) {
+                const a = text[p - 1], b = text[p];
+                if (a === '/' && b === '*') inBlock = 1;
+                else if (a === '*' && b === '/') inBlock = 0;
+            }
+        }
+        return mask;
+    }
+
     /**
      * Check if a character position falls inside a comment or string literal.
-     * Uses the same algorithm as the previously duplicated closures in
-     * checkTypeMismatches and checkFunctionCallArgs.
+     * The single-line-comment and string checks are line-local and unchanged;
+     * only the block-comment check is served from a precomputed mask.
      *
      * @param text The full (ifdef-stripped) source text
      * @param position Character offset to test
      */
-    private static isInsideCommentOrStringAt(text: string, position: number): boolean {
+    private isInsideCommentOrStringAt(text: string, position: number): boolean {
         // Check single-line comments
         let lineStart = text.lastIndexOf('\n', position) + 1;
         let lineEnd = text.indexOf('\n', position);
@@ -3794,18 +4061,13 @@ export class Analyzer {
             return true;
         }
 
-        // Check block comments - scan backwards for /* that isn't closed
-        let i = position - 1;
-        while (i >= 0) {
-            if (i > 0 && text[i - 1] === '*' && text[i] === '/') {
-                // Found end of block comment, we're outside
-                break;
-            }
-            if (i > 0 && text[i - 1] === '/' && text[i] === '*') {
-                // Found start of block comment, we're inside
-                return true;
-            }
-            i--;
+        // Block comments — precomputed once per `text`.
+        if (this.lastMaskText !== text) {
+            this.lastBlockMask = Analyzer.buildBlockCommentMask(text);
+            this.lastMaskText = text;
+        }
+        if (this.lastBlockMask![position]) {
+            return true;
         }
 
         // Check strings - count unescaped quotes before position on same line
@@ -4024,12 +4286,7 @@ export class Analyzer {
         this.checkDuplicateVariables(ast, diags);
         
         // Run pluggable diagnostic rules from the engine
-        const ruleContext = {
-            findClassByName: (name: string) => this.findClassByName(name),
-            getClassHierarchy: (name: string) => this.getClassHierarchyOrdered(name, new Set()),
-            indexedFileCount: this.docCache.size
-        };
-        diags.push(...this.diagnosticEngine.run(ast, ruleContext));
+        diags.push(...this.diagnosticEngine.run(ast));
         
         return diags;
     }
@@ -4046,8 +4303,64 @@ export class Analyzer {
     // ====================================================================
 
     /**
+     * Type of the innermost in-scope variable `name` at `line`, preferring local
+     * variables over class fields and then the smallest (most specific) scope.
+     * No cross-file fallback. Shared by checkReturnStatements and checkTypeMismatches.
+     */
+    private scopedVarTypeAtLine(
+        scopedVars: Map<string, { type: string; startLine: number; endLine: number; isClassField: boolean }[]>,
+        name: string, line: number
+    ): string | undefined {
+        const vars = scopedVars.get(name);
+        if (!vars) return undefined;
+        let bestMatch: { type: string; startLine: number; endLine: number; isClassField: boolean } | undefined;
+        for (const v of vars) {
+            if (line < v.startLine || line > v.endLine) continue;
+            if (v.isClassField) {
+                if (!bestMatch || (bestMatch.isClassField &&
+                    (v.endLine - v.startLine) < (bestMatch.endLine - bestMatch.startLine))) {
+                    bestMatch = v;
+                }
+            } else {
+                if (!bestMatch || bestMatch.isClassField ||
+                    (v.endLine - v.startLine) < (bestMatch.endLine - bestMatch.startLine)) {
+                    bestMatch = v;
+                }
+            }
+        }
+        return bestMatch?.type;
+    }
+
+    /**
+     * Type of the smallest in-scope variable `name` at `line` (kind-agnostic),
+     * falling back to full cross-file resolution (globals, class hierarchy) when
+     * no scoped entry matches. Shared by checkFunctionCallArgs and
+     * checkAccessModifierViolations.
+     */
+    private scopedVarTypeWithFallback(
+        doc: TextDocument,
+        scopedVars: Map<string, { type: string; startLine: number; endLine: number; isClassField: boolean }[]>,
+        name: string, line: number
+    ): string | undefined {
+        const entries = scopedVars.get(name);
+        if (entries) {
+            let best: { type: string; startLine: number; endLine: number } | undefined;
+            for (const e of entries) {
+                if (line >= e.startLine && line <= e.endLine) {
+                    if (!best || (e.endLine - e.startLine) < (best.endLine - best.startLine)) {
+                        best = e;
+                    }
+                }
+            }
+            if (best) return best.type;
+        }
+        const pos: Position = { line, character: 0 };
+        return this.resolveVariableType(doc, pos, name) ?? undefined;
+    }
+
+    /**
      * Check return statements in all functions (top-level and class methods).
-     * 
+     *
      * Uses the parser's ReturnStatementInfo to:
      *   - Detect missing return statements in non-void functions
      *   - Validate return expression types against declared return types
@@ -4062,26 +4375,8 @@ export class Analyzer {
         scopedVars: Map<string, { type: string; startLine: number; endLine: number; isClassField: boolean }[]>
     ): void {
         // Helper to resolve the type of a variable at a specific line
-        const getVarTypeAtLine = (name: string, line: number): string | undefined => {
-            const vars = scopedVars.get(name);
-            if (!vars) return undefined;
-            let bestMatch: { type: string; startLine: number; endLine: number; isClassField: boolean } | undefined;
-            for (const v of vars) {
-                if (line < v.startLine || line > v.endLine) continue;
-                if (v.isClassField) {
-                    if (!bestMatch || (bestMatch.isClassField &&
-                        (v.endLine - v.startLine) < (bestMatch.endLine - bestMatch.startLine))) {
-                        bestMatch = v;
-                    }
-                } else {
-                    if (!bestMatch || bestMatch.isClassField ||
-                        (v.endLine - v.startLine) < (bestMatch.endLine - bestMatch.startLine)) {
-                        bestMatch = v;
-                    }
-                }
-            }
-            return bestMatch?.type;
-        };
+        const getVarTypeAtLine = (name: string, line: number): string | undefined =>
+            this.scopedVarTypeAtLine(scopedVars, name, line);
 
         // Skip constructors, destructors, proto/native functions
         const shouldCheckFunction = (func: FunctionDeclNode, className?: string): boolean => {
@@ -4435,7 +4730,7 @@ export class Analyzer {
         // ── 2. Process classes ─────────────────────────────────────────────
         for (const node of ast.body) {
             if (node.kind === 'ClassDecl') {
-                this.checkDuplicatesInClass(node as ClassDeclNode, globalNames, diags, reportDup);
+                this.checkDuplicatesInClass(node as ClassDeclNode, globalNames, diags, localScopesOverlap, reportDup);
             }
         }
 
@@ -4462,18 +4757,9 @@ export class Analyzer {
         cls: ClassDeclNode,
         globalNames: Map<string, SymbolNodeBase>,
         diags: Diagnostic[],
+        localScopesOverlap: (a: VarDeclNode, b: VarDeclNode) => boolean,
         reportDup: (name: string, decl: SymbolNodeBase, existingLine: number) => void
     ): void {
-
-        // Position helper (kept local so each call is self-contained)
-        const posBefore = (a: Position, b: Position): boolean =>
-            a.line < b.line || (a.line === b.line && a.character < b.character);
-        const localScopesOverlap = (a: VarDeclNode, b: VarDeclNode): boolean => {
-            if (!a.scopeEnd || !b.scopeEnd) return true;
-            const aVisAtB = !posBefore(b.start, a.start) && posBefore(b.start, a.scopeEnd);
-            const bVisAtA = !posBefore(a.start, b.start) && posBefore(a.start, b.scopeEnd);
-            return aVisAtB || bVisAtA;
-        };
 
         // ── Collect class fields ───────────────────────────────────────────
         const classFields = new Map<string, SymbolNodeBase>();
@@ -5117,46 +5403,9 @@ export class Analyzer {
         // Helper to get the type of a variable at a specific line
         // Uses isClassField priority: local vars preferred over class fields,
         // then smaller ranges preferred within the same category.
-        const getVarTypeAtLine = (name: string, line: number): string | undefined => {
-            const vars = scopedVars.get(name);
-            if (!vars) return undefined;
-            
-            // Find the most specific scope that contains this line
-            // Priority: 1) local vars in range, 2) class fields in range
-            let bestMatch: { type: string; startLine: number; endLine: number; isClassField: boolean } | undefined;
-            
-            for (const v of vars) {
-                // ALL variables (including class fields) must have the line within their scope range
-                if (line < v.startLine || line > v.endLine) {
-                    continue;
-                }
-                
-                if (v.isClassField) {
-                    // Class field in range - prefer smaller (more specific) scope
-                    if (!bestMatch || (bestMatch.isClassField && 
-                        (v.endLine - v.startLine) < (bestMatch.endLine - bestMatch.startLine))) {
-                        bestMatch = v;
-                    }
-                } else {
-                    // Local variable in range - prefer over class fields
-                    // and prefer smaller (more specific) ranges
-                    if (!bestMatch || bestMatch.isClassField || 
-                        (v.endLine - v.startLine) < (bestMatch.endLine - bestMatch.startLine)) {
-                        bestMatch = v;
-                    }
-                }
-            }
-            
-            return bestMatch?.type;
-        };
-        
-        // For variable type scanning, we can still use stripped text since we just need types
-        const textForScanning = text
-            .replace(/\/\/.*$/gm, '')  // Remove single-line comments
-            .replace(/\/\*[\s\S]*?\*\//g, '')  // Remove multi-line comments
-            .replace(/"(?:[^"\\]|\\.)*"/g, '""')  // Replace "..." with ""
-            .replace(/'(?:[^'\\]|\\.)*'/g, "''");  // Replace '...' with ''
-        
+        const getVarTypeAtLine = (name: string, line: number): string | undefined =>
+            this.scopedVarTypeAtLine(scopedVars, name, line);
+
         // Pattern 1: Type varName = FunctionCall();
         // e.g., int i = GetGame();
         // Use [ \t]+ between type and varName to prevent matching across line breaks
@@ -5165,7 +5414,7 @@ export class Analyzer {
         let match;
         while ((match = funcAssignPattern.exec(text)) !== null) {
             // Skip if inside comment or string
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) {
+            if (this.isInsideCommentOrStringAt(text, match.index)) {
                 continue;
             }
             
@@ -5315,7 +5564,7 @@ export class Analyzer {
         
         while ((match = varDeclAssignPattern.exec(text)) !== null) {
             // Skip if inside comment or string
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) {
+            if (this.isInsideCommentOrStringAt(text, match.index)) {
                 continue;
             }
             
@@ -5356,7 +5605,7 @@ export class Analyzer {
         
         while ((match = reassignPattern.exec(text)) !== null) {
             // Skip if inside comment or string
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) {
+            if (this.isInsideCommentOrStringAt(text, match.index)) {
                 continue;
             }
             
@@ -5410,7 +5659,7 @@ export class Analyzer {
         
         while ((match = reassignFuncPattern.exec(text)) !== null) {
             // Skip if inside comment or string
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) {
+            if (this.isInsideCommentOrStringAt(text, match.index)) {
                 continue;
             }
             
@@ -5562,7 +5811,7 @@ export class Analyzer {
         const varChainDeclPattern = /\b(\w+)[ \t]+(\w+)\s*=\s*(\w+)\s*\./g;
         
         while ((match = varChainDeclPattern.exec(text)) !== null) {
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) continue;
+            if (this.isInsideCommentOrStringAt(text, match.index)) continue;
             if (match[0].includes('\n')) continue;
             
             const declaredType = match[1];
@@ -5620,7 +5869,7 @@ export class Analyzer {
         const varChainReassignPattern = /(?:^|[;{})\n])(\s*)(\w+)\s*=\s*(\w+)\s*\./g;
         
         while ((match = varChainReassignPattern.exec(text)) !== null) {
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) continue;
+            if (this.isInsideCommentOrStringAt(text, match.index)) continue;
             
             const leadingWs = match[1];
             const targetVar = match[2];
@@ -5704,17 +5953,10 @@ export class Analyzer {
                 overloads.push(...funcs);
             }
             
-            // Also check class methods (for unqualified calls from within a class)
-            // This still needs to iterate class index since we don't index methods separately
-            for (const [className, classes] of this.classIndex) {
-                for (const classNode of classes) {
-                    for (const member of classNode.members || []) {
-                        if (member.kind === 'FunctionDecl' && member.name === funcName) {
-                            overloads.push(member as FunctionDeclNode);
-                        }
-                    }
-                }
-            }
+            // Also check class methods (for unqualified calls from within a class).
+            // O(1) lookup via the version-gated method index.
+            const methods = this.getMethodsByName().get(funcName);
+            if (methods) overloads.push(...methods);
         }
         
         return overloads;
@@ -6147,23 +6389,8 @@ export class Analyzer {
     ): void {
         // Variable type lookup — uses simple smallest-range heuristic (no isClassField
         // distinction), with resolveVariableType fallback for cross-file resolution.
-        const getVarTypeAtLine = (name: string, line: number): string | undefined => {
-            const entries = scopedVars.get(name);
-            if (entries) {
-                let best: { type: string; startLine: number; endLine: number } | undefined;
-                for (const e of entries) {
-                    if (line >= e.startLine && line <= e.endLine) {
-                        if (!best || (e.endLine - e.startLine) < (best.endLine - best.startLine)) {
-                            best = e;
-                        }
-                    }
-                }
-                if (best) return best.type;
-            }
-            // Fall back to full cross-file resolution (globals, class hierarchy, etc.)
-            const pos: Position = { line, character: 0 };
-            return this.resolveVariableType(doc, pos, name) ?? undefined;
-        };
+        const getVarTypeAtLine = (name: string, line: number): string | undefined =>
+            this.scopedVarTypeWithFallback(doc, scopedVars, name, line);
         
         // Keywords and built-ins that look like function calls but aren't
         const skipNames = new Set([
@@ -6180,7 +6407,7 @@ export class Analyzer {
         let match: RegExpExecArray | null;
         
         while ((match = callPattern.exec(text)) !== null) {
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) continue;
+            if (this.isInsideCommentOrStringAt(text, match.index)) continue;
             
             const funcName = match[1];
             if (skipNames.has(funcName)) continue;
@@ -6494,22 +6721,8 @@ export class Analyzer {
         scopedVars: Map<string, { type: string; startLine: number; endLine: number; isClassField: boolean }[]>
     ): void {
         // Variable type lookup (same helper used by other checkers)
-        const getVarTypeAtLine = (name: string, line: number): string | undefined => {
-            const entries = scopedVars.get(name);
-            if (entries) {
-                let best: { type: string; startLine: number; endLine: number } | undefined;
-                for (const e of entries) {
-                    if (line >= e.startLine && line <= e.endLine) {
-                        if (!best || (e.endLine - e.startLine) < (best.endLine - best.startLine)) {
-                            best = e;
-                        }
-                    }
-                }
-                if (best) return best.type;
-            }
-            const pos: Position = { line, character: 0 };
-            return this.resolveVariableType(doc, pos, name) ?? undefined;
-        };
+        const getVarTypeAtLine = (name: string, line: number): string | undefined =>
+            this.scopedVarTypeWithFallback(doc, scopedVars, name, line);
 
         // Helper: check access and push diagnostic if violated
         const checkAccess = (
@@ -6572,16 +6785,21 @@ export class Analyzer {
             return null;
         };
 
+        // Only member names actually declared private/protected somewhere can ever
+        // produce a diagnostic; everything else skips the expensive resolution.
+        const restricted = this.getRestrictedMemberNames();
+
         // ── 1. Qualified access: obj.member and obj.Method() ──────────────
         // Match obj.member (both field access and method calls)
         const memberAccessPattern = /\b(\w+)\s*\.\s*(\w+)\b/g;
         let match: RegExpExecArray | null;
 
         while ((match = memberAccessPattern.exec(text)) !== null) {
-            if (Analyzer.isInsideCommentOrStringAt(text, match.index)) continue;
-
             const objName = match[1];
             const memberName = match[2];
+            if (!restricted.has(memberName)) continue;
+            if (this.isInsideCommentOrStringAt(text, match.index)) continue;
+
             const memberStart = match.index + match[0].indexOf(memberName);
             const lineNum = Analyzer.getLineFromOffset(lineOffsets, match.index);
             const containingClass = this.findContainingClass(ast, { line: lineNum, character: 0 });
@@ -6633,8 +6851,9 @@ export class Analyzer {
 
                 while ((callMatch = callPattern.exec(bodyText)) !== null) {
                     const callName = callMatch[1];
+                    if (!restricted.has(callName)) continue;
                     const absOffset = funcStartOffset + callMatch.index;
-                    if (Analyzer.isInsideCommentOrStringAt(text, absOffset)) continue;
+                    if (this.isInsideCommentOrStringAt(text, absOffset)) continue;
 
                     // Skip if preceded by '.' or '::' (qualified call — handled above)
                     const charBefore = absOffset > 0 ? text[absOffset - 1] : '';
@@ -6662,6 +6881,7 @@ export class Analyzer {
                     for (const l of func.locals || []) { if (l.name) localNames.add(l.name); }
 
                     for (const ref of func.bodyIdentifierRefs) {
+                        if (!restricted.has(ref.name)) continue;
                         // Skip if it's an own member of this class
                         if (ownMembers.has(ref.name)) continue;
 
@@ -6782,11 +7002,7 @@ export class Analyzer {
         
         // Track if we're inside a block comment
         let inBlockComment = false;
-        
-        // Track brace depth - anything inside {} is fine (enums, class bodies, arrays)
-        // Only unclosed () across lines is the actual multi-line statement problem
-        let braceDepth = 0;
-        
+
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i].trim();
             
@@ -6808,11 +7024,6 @@ export class Analyzer {
                 continue;
             }
             
-            // Track brace depth
-            const openBraces = (line.match(/\{/g) || []).length;
-            const closeBraces = (line.match(/\}/g) || []).length;
-            braceDepth += openBraces - closeBraces;
-            
             // Strip inline comments before checking operators/terminators
             // "x = 1.0; // 100%" → "x = 1.0;" (otherwise % looks like a binary op)
             // Neutralize string contents (replace chars with spaces) so "//" inside strings
@@ -6821,7 +7032,10 @@ export class Analyzer {
             const neutralized = line.replace(/"(?:[^"\\]|\\.)*"/g, m => '"' + ' '.repeat(m.length - 2) + '"')
                                     .replace(/'(?:[^'\\]|\\.)*'/g, m => "'" + ' '.repeat(m.length - 2) + "'");
             const commentIdx = neutralized.indexOf('//');
-            const codePart = (commentIdx >= 0 ? line.substring(0, commentIdx) : line).trimEnd();
+            // Slice the string-neutralized text (not the raw line) so parentheses,
+            // operators, and terminators INSIDE string literals aren't counted —
+            // e.g. Print("(unbalanced") must not look like an unclosed paren.
+            const codePart = (commentIdx >= 0 ? neutralized.substring(0, commentIdx) : neutralized).trimEnd();
             
             // Skip lines that are only a comment (nothing left after stripping)
             if (!codePart) continue;
@@ -7013,22 +7227,19 @@ export class Analyzer {
             if (this.findClassByName(typeName)) return true;
             if (this.findEnumByName(typeName)) return true;
             
-            // Also check typedefs and any top-level symbol with matching name
-            for (const [uri, fileAst] of this.docCache) {
-                for (const node of fileAst.body) {
-                    if (node.name === typeName) {
-                        return true;
-                    }
-                }
-            }
-            
-            // Also check current file's AST (in case it wasn't cached yet)
+            // Any top-level symbol (class/function/enum/typedef/global var) in an
+            // indexed file: URI — O(1) via the global symbol index, which is kept
+            // in exact sync with docCache for file: URIs (replaces a full docCache scan).
+            if (this.globalSymbolIndex.has(typeName)) return true;
+
+            // Also check current file's AST (in case it wasn't cached yet, or is a
+            // non-file: buffer that never enters the global index)
             for (const node of ast.body) {
                 if (node.name === typeName) {
                     return true;
                 }
             }
-            
+
             return false;
         };
         
@@ -7150,22 +7361,11 @@ export class Analyzer {
                 if (this.findEnumByName(name)) continue;
                 if (this.functionIndex.has(name)) continue;
                 
-                // Skip if it's in the global symbol index
+                // Skip if it's in the global symbol index (covers all top-level
+                // names across indexed file: URIs, so a full docCache scan here
+                // would be redundant).
                 if (this.globalSymbolIndex.has(name)) continue;
-                
-                // Skip if it matches any top-level name in any cached file
-                let foundInCache = false;
-                for (const [, fileAst] of this.docCache) {
-                    for (const node of fileAst.body) {
-                        if (node.name === name) {
-                            foundInCache = true;
-                            break;
-                        }
-                    }
-                    if (foundInCache) break;
-                }
-                if (foundInCache) continue;
-                
+
                 // Also check current file's AST
                 let foundInCurrentFile = false;
                 for (const node of ast.body) {
