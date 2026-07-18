@@ -1,6 +1,6 @@
 import { Diagnostic, DiagnosticSeverity } from 'vscode-languageserver';
-import { DiagnosticRule, RuleContext } from './rules';
-import { File, ClassDeclNode, FunctionDeclNode, VarDeclNode } from '../ast/parser';
+import { DiagnosticRule } from './rules';
+import { File, ClassDeclNode, FunctionDeclNode } from '../ast/parser';
 
 /**
  * Pluggable Diagnostic Rule Engine
@@ -28,11 +28,11 @@ export class DiagnosticEngine {
     }
 
     /** Run all registered rules against an AST file */
-    run(ast: File, context: RuleContext): Diagnostic[] {
+    run(ast: File): Diagnostic[] {
         const diagnostics: Diagnostic[] = [];
         for (const rule of this.rules) {
             try {
-                const ruleDiags = rule.check(ast, context);
+                const ruleDiags = rule.check(ast);
                 diagnostics.push(...ruleDiags);
             } catch (err) {
                 // Don't let a single rule failure break all diagnostics
@@ -55,7 +55,7 @@ class ConflictingModifiersRule implements DiagnosticRule {
     name = 'Conflicting Modifiers';
     severity = DiagnosticSeverity.Error;
 
-    check(ast: File, _context: RuleContext): Diagnostic[] {
+    check(ast: File): Diagnostic[] {
         const diags: Diagnostic[] = [];
         
         const conflicts: [string, string, string][] = [
@@ -114,19 +114,18 @@ class StrongRefParameterRule implements DiagnosticRule {
 
     private static readonly STRONG_REF_MODIFIERS = ['autoptr', 'ref'];
 
-    check(ast: File, _context: RuleContext): Diagnostic[] {
+    check(ast: File): Diagnostic[] {
         const diags: Diagnostic[] = [];
 
         const checkParams = (func: FunctionDeclNode) => {
             for (const param of func.parameters) {
-                for (const mod of StrongRefParameterRule.STRONG_REF_MODIFIERS) {
-                    if (param.modifiers?.includes(mod)) {
-                        diags.push({
-                            message: `Method argument '${param.name}' can't be a strong reference. Remove '${mod}' from the parameter.`,
-                            range: { start: param.nameStart, end: param.nameEnd },
-                            severity: this.severity
-                        });
-                    }
+                const mod = param.modifiers?.find(m => StrongRefParameterRule.STRONG_REF_MODIFIERS.includes(m));
+                if (mod) {
+                    diags.push({
+                        message: `Method argument '${param.name}' can't be a strong reference. Remove '${mod}' from the parameter.`,
+                        range: { start: param.nameStart, end: param.nameEnd },
+                        severity: this.severity
+                    });
                 }
             }
         };
